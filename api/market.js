@@ -98,8 +98,8 @@ export default async function handler(req, res) {
           if (data.tick && data.req_id === 1) {
             tick = {
               symbol: data.tick.symbol,
-              price: data.tick.quote,
-              epoch: data.tick.epoch
+              price: Number(data.tick.quote),
+              epoch: Number(data.tick.epoch)
             };
           }
 
@@ -112,11 +112,34 @@ export default async function handler(req, res) {
           }
 
           if (tick && m1 && m5) {
+            const normalizeCandles = (candles, granularity) => {
+              return candles
+                .map(c => ({
+                  epoch: Number(c.epoch),
+                  open: Number(c.open),
+                  high: Number(c.high),
+                  low: Number(c.low),
+                  close: Number(c.close)
+                }))
+                .filter(c =>
+                  Number.isFinite(c.epoch) &&
+                  Number.isFinite(c.open) &&
+                  Number.isFinite(c.high) &&
+                  Number.isFinite(c.low) &&
+                  Number.isFinite(c.close) &&
+                  c.epoch + granularity <= tick.epoch
+                )
+                .sort((a, b) => a.epoch - b.epoch);
+            };
+
+            const candles1m = normalizeCandles(m1, 60);
+            const candles5m = normalizeCandles(m5, 300);
+
             finish(resolve, {
               tick,
               candles: {
-                m1,
-                m5
+                m1: candles1m,
+                m5: candles5m
               }
             });
           }
