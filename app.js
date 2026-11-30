@@ -1,6 +1,6 @@
 
  // PHANTOM HUNTER - PHANTOM DERIVED
-// LIVE MARKET DATA + ADVANCED SIGNAL FILTER + SIGNAL HISTORY
+// MULTI-CONFIRMATION SIGNAL ENGINE
 // DEMO PROPOSAL MODE ONLY - NO CONTRACT PURCHASES
 
 "use strict";
@@ -36,15 +36,19 @@ let engineBusy = false;
 let marketTimer = null;
 let marketBusy = false;
 
-// SIGNAL ENGINE STATE
+// MARKET DATA STATE
 let tickHistory = [];
 let lastTickEpoch = null;
 
+let candleData = {
+  m1: [],
+  m5: []
+};
+
 let currentSignal = "COLLECTING DATA";
-let currentSignalReason = "Waiting for market ticks...";
+let currentSignalReason = "Waiting for candle data...";
 
 const MAX_TICKS = 30;
-const MIN_TICKS = 10;
 
 // SIGNAL TRACKER
 let signalHistory = [];
@@ -54,7 +58,14 @@ let lastTrackedSignal = "WAIT";
 const SIGNAL_HISTORY_LIMIT = 20;
 const SIGNAL_CHECK_TICKS = 5;
 
-// BOT CONFIGURATION
+// STRATEGY SETTINGS
+const EMA_FAST = 9;
+const EMA_SLOW = 21;
+const RSI_PERIOD = 7;
+const ADX_PERIOD = 14;
+const ATR_PERIOD = 14;
+const MIN_ADX = 20;
+
 const botConfigurations = {
   "PHANTOM DIGITS HUNTER": {
     strategy: "Digit Matches / Differs",
@@ -65,7 +76,7 @@ const botConfigurations = {
   "PHANTOM VOLATILITY HUNTER": {
     strategy: "Rise / Fall",
     strategyValue: "rise_fall",
-    description: "Volatility Rise/Fall signal system selected."
+    description: "Multi-confirmation trend system selected."
   },
 
   "PHANTOM OVER UNDER": {
@@ -200,11 +211,17 @@ function resetSignalData() {
   tickHistory = [];
   lastTickEpoch = null;
 
+  candleData = {
+    m1: [],
+    m5: []
+  };
+
   currentSignal = "COLLECTING DATA";
-  currentSignalReason = "Waiting for new market ticks...";
+  currentSignalReason = "Waiting for new candle data...";
 
   lastTrackedSignal = "WAIT";
   pendingSignals = [];
+  signalHistory = [];
 
   updateSignalDisplay();
   updateSignalHistoryDisplay();
@@ -218,14 +235,197 @@ function average(values) {
     values.length;
 }
 
+// EMA
+function calculateEMA(values, period) {
+  if (values.length < period) return [];
+
+  const multiplier = 2 / (period + 1);
+
+  let ema = average(values.slice(0, period));
+  const results = [];
+
+  results.push(ema);
+
+  for (let i = period; i < values.length; i++) {
+    ema = (values[i] - ema) * multiplier + ema;
+    results.push(ema);
+  }
+
+  return results;
+}
+
+// RSI
+function calculateRSI(values, period = RSI_PERIOD) {
+  if (values.length <= period) return null;
+
+  const changes = [];
+
+  for (let i = 1; i < values.length; i++) {
+    changes.push(values[i] - values[i - 1]);
+  }
+
+  const recent = changes.slice(-period);
+
+  const gains = recent.filter(change => change > 0);
+  const losses = recent.filter(change => change < 0);
+
+  const averageGain =
+    gains.reduce((sum, value) => sum + value, 0) / period;
+
+  const averageLoss =
+    losses.reduce((sum, value) => sum + Math.abs(value), 0) / period;
+
+  if (averageLoss === 0 && averageGain === 0) {
+    return 50;
+  }
+
+  if (averageLoss === 0) {
+    return 100;
+  }
+
+  if (averageGain === 0) {
+    return 0;
+  }
+
+  const rs = averageGain / averageLoss;
+
+  return 100 - (100 / (1 + rs));
+}
+
+// ATR SERIES
+function calculateATRSeries(candles, period = ATR_PERIOD) {
+  if (candles.length < period + 1) return [];
+
+  const trueRanges = [];
+
+  for (let i = 1; i < candles.length; i++) {
+    const candle = candles[i];
+    const previous = candles[i - 1];
+
+    const high = Number(candle.high);
+    const low = Number(candle.low);
+    const previousClose = Number(previous.close);
+
+    const tr = Math.max(
+      high - low,
+      Math.abs(high - previousClose),
+      Math.abs(low - previousClose)
+    );
+
+    trueRanges.push(tr);
+  }
+
+  const results = [];
+
+  for (let i = period - 1; i < trueRanges.length; i++) {
+    results.push(
+      average(trueRanges.slice(i - period + 1, i + 1))
+    );
+  }
+
+  return results;
+}
+
+// ADX
+function calculateADX(candles, period = ADX_PERIOD) {
+  if (candles.length < period * 2 + 1) return null;
+
+  const trs = [];
+  const plusDM = [];
+  const minusDM = [];
+
+  for (let i = 1; i < candles.length; i++) {
+    const current = candles[i];
+    const previous = candles[i - 1];
+
+    const upMove =
+      Number(current.high) - Number(previous.high);
+
+    const downMove =
+      Number(previous.low) - Number(current.low);
+
+    plusDM.push(
+      upMove > downMove && upMove > 0
+        ? upMove
+        : 0
+    );
+
+    minusDM.push(
+      downMove > upMove && downMove > 0
+        ? downMove
+        : 0
+    );
+
+    trs.push(
+      Math.max(
+        Number(current.high) - Number(current.low),
+        Math.abs(Number(current.high) - Number(previous.close)),
+        Math.abs(Number(current.low) - Number(previous.close))
+      )
+    );
+  }
+
+  const dxValues = [];
+
+  for (let i = period - 1; i < trs.length; i++) {
+    const trSum = sum(trs.slice(i - period + 1, i + 1));
+    const plusSum = sum(plusDM.slice(i - period + 1, i + 1));
+    const minusSum = sum(minusDM.slice(i - period + 1, i + 1));
+
+    if (trSum === 0) {
+      dxValues.push(0);
+      continue;
+    }
+
+    const plusDI = (plusSum / trSum) * 100;
+    const minusDI = (minusSum / trSum) * 100;
+
+    const denominator = plusDI + minusDI;
+
+    const dx = denominator === 0
+      ? 0
+      : Math.abs(plusDI - minusDI) / denominator * 100;
+
+    dxValues.push(dx);
+  }
+
+  if (dxValues.length < period) return null;
+
+  return average(dxValues.slice(-period));
+}
+
+// SUM
+function sum(values) {
+  return values.reduce((total, value) => total + value, 0);
+}
+
+// CANDLE VALIDATION
+function validCandles(candles) {
+  if (!Array.isArray(candles)) return [];
+
+  return candles.filter(candle =>
+    candle &&
+    Number.isFinite(Number(candle.open)) &&
+    Number.isFinite(Number(candle.high)) &&
+    Number.isFinite(Number(candle.low)) &&
+    Number.isFinite(Number(candle.close))
+  );
+}
+
 // SIGNAL ENGINE
-// TREND CONFIRMATION + NOISE FILTER
 function calculateSignal() {
-  if (tickHistory.length < MIN_TICKS) {
+  const m1All = validCandles(candleData.m1);
+  const m5All = validCandles(candleData.m5);
+
+  // Exclude the most recent potentially unfinished candle
+  const m1 = m1All.slice(0, -1);
+  const m5 = m5All.slice(0, -1);
+
+  if (m1.length < 35 || m5.length < 35) {
     currentSignal = "COLLECTING DATA";
 
     currentSignalReason =
-      `${tickHistory.length}/${MIN_TICKS} different ticks collected`;
+      "Waiting for enough closed M1 and M5 candles.";
 
     lastTrackedSignal = "WAIT";
 
@@ -234,81 +434,121 @@ function calculateSignal() {
     return;
   }
 
-  const prices = tickHistory.map(tick => tick.price);
+  const m1Closes = m1.map(candle => Number(candle.close));
+  const m5Closes = m5.map(candle => Number(candle.close));
 
-  const recentFive = prices.slice(-5);
-  const previousFive = prices.slice(-10, -5);
+  // M1 INDICATORS
+  const m1FastEMA = calculateEMA(m1Closes, EMA_FAST);
+  const m1SlowEMA = calculateEMA(m1Closes, EMA_SLOW);
 
-  const shortAverage = average(recentFive);
-  const previousAverage = average(previousFive);
+  const m1Fast = m1FastEMA[m1FastEMA.length - 1];
+  const m1Slow = m1SlowEMA[m1SlowEMA.length - 1];
 
-  const latestPrice = prices[prices.length - 1];
+  const m1RSI = calculateRSI(m1Closes, RSI_PERIOD);
+  const m1ADX = calculateADX(m1, ADX_PERIOD);
+  const m1ATRSeries = calculateATRSeries(m1, ATR_PERIOD);
 
-  // Four latest price changes
-  const recentChanges = [];
+  const m1ATR =
+    m1ATRSeries[m1ATRSeries.length - 1];
 
-  for (let i = prices.length - 4; i < prices.length; i++) {
-    recentChanges.push(prices[i] - prices[i - 1]);
-  }
+  // M5 INDICATORS
+  const m5FastEMA = calculateEMA(m5Closes, EMA_FAST);
+  const m5SlowEMA = calculateEMA(m5Closes, EMA_SLOW);
 
-  const upwardMoves = recentChanges.filter(
-    change => change > 0
-  ).length;
+  const m5Fast = m5FastEMA[m5FastEMA.length - 1];
+  const m5Slow = m5SlowEMA[m5SlowEMA.length - 1];
 
-  const downwardMoves = recentChanges.filter(
-    change => change < 0
-  ).length;
+  // ATR FILTER
+  const recentATRValues = m1ATRSeries.slice(-20);
+  const averageATR = average(recentATRValues);
 
-  const averageMovement = average(
-    recentChanges.map(change => Math.abs(change))
-  );
+  const atrValid =
+    Number.isFinite(m1ATR) &&
+    m1ATR > 0 &&
+    averageATR > 0 &&
+    m1ATR >= averageATR * 0.5 &&
+    m1ATR <= averageATR * 2.5;
 
-  const movement = shortAverage - previousAverage;
+  // CANDLE CONFIRMATION
+  const lastCandle = m1[m1.length - 1];
+  const previousCandle = m1[m1.length - 2];
 
-  // Noise filter
-  const noiseThreshold = averageMovement * 0.25;
+  const bullishCandle =
+    Number(lastCandle.close) > Number(lastCandle.open) &&
+    Number(lastCandle.close) > Number(previousCandle.high);
 
-  const risingTrend =
-    shortAverage > previousAverage &&
-    latestPrice > shortAverage &&
-    upwardMoves >= 3 &&
-    movement > noiseThreshold;
+  const bearishCandle =
+    Number(lastCandle.close) < Number(lastCandle.open) &&
+    Number(lastCandle.close) < Number(previousCandle.low);
 
-  const fallingTrend =
-    shortAverage < previousAverage &&
-    latestPrice < shortAverage &&
-    downwardMoves >= 3 &&
-    Math.abs(movement) > noiseThreshold;
+  // TREND FILTER
+  const m5Bullish = m5Fast > m5Slow;
+  const m5Bearish = m5Fast < m5Slow;
 
-  if (risingTrend) {
+  // ENTRY FILTER
+  const m1Bullish = m1Fast > m1Slow;
+  const m1Bearish = m1Fast < m1Slow;
+
+  // MOMENTUM
+  const bullishMomentum =
+    m1RSI > 50 && m1RSI < 75;
+
+  const bearishMomentum =
+    m1RSI < 50 && m1RSI > 25;
+
+  // STRENGTH
+  const trendStrong =
+    Number.isFinite(m1ADX) && m1ADX >= MIN_ADX;
+
+  const riseConditions =
+    m5Bullish &&
+    m1Bullish &&
+    bullishMomentum &&
+    trendStrong &&
+    atrValid &&
+    bullishCandle;
+
+  const fallConditions =
+    m5Bearish &&
+    m1Bearish &&
+    bearishMomentum &&
+    trendStrong &&
+    atrValid &&
+    bearishCandle;
+
+  if (riseConditions) {
     currentSignal = "RISE";
 
     currentSignalReason =
-      "Upward trend confirmed by recent price movements.";
+      "M5 trend, M1 trend, RSI, ADX, ATR and bullish candle confirmed.";
 
-  } else if (fallingTrend) {
+  } else if (fallConditions) {
     currentSignal = "FALL";
 
     currentSignalReason =
-      "Downward trend confirmed by recent price movements.";
+      "M5 trend, M1 trend, RSI, ADX, ATR and bearish candle confirmed.";
 
   } else {
     currentSignal = "WAIT";
 
     currentSignalReason =
-      "Trend confirmation failed or price movement is too small.";
+      "One or more confirmation filters failed.";
   }
 
-  // RECORD NEW DIRECTIONAL SIGNAL
+  // RECORD DIRECTIONAL SIGNAL
+  const latestPrice = Number(lastCandle.close);
+
   trackDirectionalSignal(latestPrice);
 
   updateSignalDisplay({
-    shortAverage,
-    previousAverage,
-    movement,
-    upwardMoves,
-    downwardMoves,
-    noiseThreshold
+    m1Fast,
+    m1Slow,
+    m5Fast,
+    m5Slow,
+    rsi: m1RSI,
+    adx: m1ADX,
+    atr: m1ATR,
+    atrValid
   });
 
   updateSignalHistoryDisplay();
@@ -322,13 +562,11 @@ function trackDirectionalSignal(price) {
     return;
   }
 
-  // Prevent overlapping signal evaluations
   if (pendingSignals.length > 0) {
     lastTrackedSignal = currentSignal;
     return;
   }
 
-  // Record only a new signal transition
   if (currentSignal === lastTrackedSignal) {
     return;
   }
@@ -357,7 +595,6 @@ function evaluatePendingSignals(tick) {
   for (let i = pendingSignals.length - 1; i >= 0; i--) {
     const signal = pendingSignals[i];
 
-    // Ignore the entry tick
     if (tick.epoch <= signal.entryEpoch) {
       continue;
     }
@@ -429,29 +666,22 @@ function updateSignalHistoryDisplay() {
   let pendingHTML = "";
 
   if (pendingSignals.length) {
-    pendingHTML = pendingSignals.map(signal => {
-      return `
-        <div style="
-          padding:8px;
-          margin-top:6px;
-          border-bottom:1px solid #20344c;
-        ">
-          <span style="color:${
-            signal.direction === "RISE"
-              ? "#20d68b"
-              : "#ff6262"
-          }">
-            ${signal.direction}
-          </span>
-          |
-          Entry: ${signal.entryPrice}
-          |
-          ${signal.ticksPassed}/${SIGNAL_CHECK_TICKS} ticks
-          |
-          PENDING
-        </div>
-      `;
-    }).join("");
+    pendingHTML = pendingSignals.map(signal => `
+      <div style="
+        padding:8px;
+        margin-top:6px;
+        border-bottom:1px solid #20344c;
+      ">
+        <span style="color:${
+          signal.direction === "RISE"
+            ? "#20d68b"
+            : "#ff6262"
+        }">${signal.direction}</span>
+        | Entry: ${signal.entryPrice}
+        | ${signal.ticksPassed}/${SIGNAL_CHECK_TICKS} ticks
+        | PENDING
+      </div>
+    `).join("");
   } else {
     pendingHTML = `
       <div style="margin-top:8px;color:#9fb4cc;">
@@ -481,15 +711,10 @@ function updateSignalHistoryDisplay() {
             signal.direction === "RISE"
               ? "#20d68b"
               : "#ff6262"
-          }">
-            ${signal.direction}
-          </span>
-          |
-          Entry: ${signal.entryPrice}
-          |
-          Exit: ${signal.exitPrice}
-          |
-          <span style="color:${resultColor}">
+          }">${signal.direction}</span>
+          | Entry: ${signal.entryPrice}
+          | Exit: ${signal.exitPrice}
+          | <span style="color:${resultColor}">
             ${signal.result}
           </span>
           <br>
@@ -573,15 +798,20 @@ function updateSignalDisplay(details = null) {
   let extra = "";
 
   if (details) {
-    extra =
-      `<br>Recent average: ${details.shortAverage.toFixed(5)}` +
-      `<br>Previous average: ${details.previousAverage.toFixed(5)}` +
-      `<br>Upward movements: ${details.upwardMoves}/4` +
-      `<br>Downward movements: ${details.downwardMoves}/4`;
+    extra = `
+      <br>M1 EMA 9: ${details.m1Fast.toFixed(5)}
+      <br>M1 EMA 21: ${details.m1Slow.toFixed(5)}
+      <br>M5 EMA 9: ${details.m5Fast.toFixed(5)}
+      <br>M5 EMA 21: ${details.m5Slow.toFixed(5)}
+      <br>RSI 7: ${details.rsi.toFixed(2)}
+      <br>ADX 14: ${details.adx.toFixed(2)}
+      <br>ATR 14: ${details.atr.toFixed(5)}
+      <br>ATR filter: ${details.atrValid ? "PASS" : "FAIL"}
+    `;
   }
 
   display.innerHTML =
-    `PHANTOM SIGNAL ENGINE<br>` +
+    `PHANTOM MULTI-CONFIRMATION ENGINE<br>` +
     `<span style="color:${signalColor};font-size:23px;">${currentSignal}</span>` +
     `<br>${currentSignalReason}` +
     `<br>Ticks collected: ${tickHistory.length}/${MAX_TICKS}` +
@@ -598,14 +828,12 @@ function recordMarketTick(tick) {
     return;
   }
 
-  // Prevent duplicate ticks
   if (epoch === lastTickEpoch) {
     return;
   }
 
   lastTickEpoch = epoch;
 
-  // Evaluate previous signals using new ticks
   evaluatePendingSignals({
     price,
     epoch
@@ -623,7 +851,7 @@ function recordMarketTick(tick) {
   calculateSignal();
 }
 
-// FETCH LIVE PRICE
+// FETCH LIVE MARKET
 async function updateLiveMarket() {
   if (marketBusy) return;
 
@@ -644,8 +872,15 @@ async function updateLiveMarket() {
 
     const data = await response.json();
 
-    if (!response.ok || !data.success || !data.tick) {
-      throw new Error(data.error || "Market data unavailable.");
+    if (
+      !response.ok ||
+      !data.success ||
+      !data.tick ||
+      !data.candles
+    ) {
+      throw new Error(
+        data.error || "Market data unavailable."
+      );
     }
 
     if (display) {
@@ -661,11 +896,23 @@ async function updateLiveMarket() {
         ).toLocaleTimeString()}`;
     }
 
+    candleData.m1 = Array.isArray(data.candles.m1)
+      ? data.candles.m1
+      : [];
+
+    candleData.m5 = Array.isArray(data.candles.m5)
+      ? data.candles.m5
+      : [];
+
     recordMarketTick(data.tick);
+
+    // Refresh candle-based signal even when tick epoch is unchanged
+    calculateSignal();
 
   } catch (error) {
     if (display) {
-      display.textContent = "Market connection: " + error.message;
+      display.textContent =
+        "Market connection: " + error.message;
     }
 
     console.error("PHANTOM MARKET:", error);
@@ -681,7 +928,10 @@ function startMarketUpdates() {
 
   updateLiveMarket();
 
-  marketTimer = setInterval(updateLiveMarket, 3000);
+  marketTimer = setInterval(
+    updateLiveMarket,
+    3000
+  );
 }
 
 // STOP MARKET UPDATES
@@ -880,7 +1130,8 @@ function displayAccount(account) {
       option.textContent =
         `${String(item.account_type || "").toUpperCase()} • ${item.account_id}`;
 
-      option.selected = item.account_id === account.account_id;
+      option.selected =
+        item.account_id === account.account_id;
 
       selector.appendChild(option);
     });
@@ -900,10 +1151,13 @@ function displayAccount(account) {
 // CHECK DERIV CONNECTION
 async function checkDerivConnection() {
   try {
-    const response = await fetch("/api/auth/deriv/status", {
-      cache: "no-store",
-      credentials: "same-origin"
-    });
+    const response = await fetch(
+      "/api/auth/deriv/status",
+      {
+        cache: "no-store",
+        credentials: "same-origin"
+      }
+    );
 
     const data = await response.json();
 
@@ -921,7 +1175,8 @@ async function checkDerivConnection() {
       }
 
       if (connectBtn) {
-        connectBtn.textContent = "Connect Deriv account";
+        connectBtn.textContent =
+          "Connect Deriv account";
       }
 
       return;
@@ -946,7 +1201,8 @@ async function checkDerivConnection() {
 
   } catch (error) {
     if (connectionNote) {
-      connectionNote.textContent = "Connection check failed.";
+      connectionNote.textContent =
+        "Connection check failed.";
     }
 
     console.error("PHANTOM CONNECTION:", error);
@@ -991,7 +1247,11 @@ function validateSettings() {
 
 // FORMAT QUOTE VALUES
 function formatQuote(value, currency) {
-  if (value === null || value === undefined || value === "") {
+  if (
+    value === null ||
+    value === undefined ||
+    value === ""
+  ) {
     return "Unavailable";
   }
 
@@ -1020,9 +1280,13 @@ async function activateAutomaticMode() {
   engineBusy = true;
   currentMode = "manual";
 
-  setStatus("PHANTOM is requesting Rise and Fall quotes...");
+  setStatus(
+    "PHANTOM is requesting Rise and Fall quotes..."
+  );
 
-  showActivity("Connecting to Deriv proposal service...");
+  showActivity(
+    "Connecting to Deriv proposal service..."
+  );
 
   try {
     const symbol = getMarketSymbol();
@@ -1050,7 +1314,9 @@ async function activateAutomaticMode() {
     const data = await response.json();
 
     if (!response.ok || !data.success) {
-      throw new Error(data.error || "Proposal request failed.");
+      throw new Error(
+        data.error || "Proposal request failed."
+      );
     }
 
     const rise =
@@ -1062,24 +1328,33 @@ async function activateAutomaticMode() {
       data.fall;
 
     if (!rise || !fall) {
-      throw new Error("Deriv did not return both proposals.");
+      throw new Error(
+        "Deriv did not return both proposals."
+      );
     }
 
-    const currency = selectedAccount.currency || "USD";
+    const currency =
+      selectedAccount.currency || "USD";
 
     showActivity(
       "PHANTOM VOLATILITY HUNTER\n" +
       "DEMO PROPOSAL RESULTS\n\n" +
       "MARKET: " + symbol + "\n" +
       "SIGNAL: " + currentSignal + "\n" +
-      "STAKE: " + formatQuote(stakeInput?.value, currency) + "\n" +
-      "DURATION: " + durationInput?.value + " ticks\n\n" +
+      "STAKE: " +
+      formatQuote(stakeInput?.value, currency) + "\n" +
+      "DURATION: " +
+      durationInput?.value + " ticks\n\n" +
       "RISE QUOTE\n" +
-      "Price: " + formatQuote(rise.ask_price, currency) + "\n" +
-      "Payout: " + formatQuote(rise.payout, currency) + "\n\n" +
+      "Price: " +
+      formatQuote(rise.ask_price, currency) + "\n" +
+      "Payout: " +
+      formatQuote(rise.payout, currency) + "\n\n" +
       "FALL QUOTE\n" +
-      "Price: " + formatQuote(fall.ask_price, currency) + "\n" +
-      "Payout: " + formatQuote(fall.payout, currency) + "\n\n" +
+      "Price: " +
+      formatQuote(fall.ask_price, currency) + "\n" +
+      "Payout: " +
+      formatQuote(fall.payout, currency) + "\n\n" +
       "STATUS: QUOTES RECEIVED\n" +
       "NO CONTRACT PURCHASED"
     );
@@ -1090,10 +1365,13 @@ async function activateAutomaticMode() {
 
   } catch (error) {
     showActivity(
-      "PROPOSAL REQUEST FAILED\n\n" + error.message
+      "PROPOSAL REQUEST FAILED\n\n" +
+      error.message
     );
 
-    setStatus("Proposal check failed: " + error.message);
+    setStatus(
+      "Proposal check failed: " + error.message
+    );
 
     console.error("PHANTOM PROPOSALS:", error);
 
@@ -1121,7 +1399,9 @@ function stopAutomaticMode(message) {
     );
   });
 
-  setStatus(message || "Automatic mode stopped.");
+  setStatus(
+    message || "Automatic mode stopped."
+  );
 }
 
 // INITIALIZE
