@@ -418,7 +418,6 @@ function calculateSignal() {
   const m1 = validCandles(candleData.m1);
   const m5 = validCandles(candleData.m5);
 
-  // API ALREADY FILTERS UNFINISHED CANDLES
   if (m1.length < 35 || m5.length < 35) {
     currentSignal = "COLLECTING DATA";
     currentSignalReason =
@@ -471,7 +470,7 @@ function calculateSignal() {
     return;
   }
 
-  // ATR VOLATILITY FILTER
+  // ATR FILTER
   const recentATRValues = m1ATRSeries.slice(-20);
   const averageATR = average(recentATRValues);
 
@@ -549,7 +548,7 @@ function calculateSignal() {
       "Confirmation incomplete. Waiting for stronger conditions.";
   }
 
-  // TRACK USING LIVE TICK PRICE
+  // TRACK SIGNAL
   const tick = tickHistory.at(-1);
 
   if (tick) {
@@ -579,11 +578,13 @@ function trackDirectionalSignal(price) {
     return;
   }
 
+  // One pending signal at a time
   if (pendingSignals.length > 0) {
     lastTrackedSignal = currentSignal;
     return;
   }
 
+  // Avoid duplicate signals
   if (currentSignal === lastTrackedSignal) {
     return;
   }
@@ -603,6 +604,8 @@ function trackDirectionalSignal(price) {
   });
 
   lastTrackedSignal = currentSignal;
+
+  updateSignalHistoryDisplay();
 }
 
 // EVALUATE SIGNALS
@@ -616,42 +619,46 @@ function evaluatePendingSignals(tick) {
 
     signal.ticksPassed++;
 
-    if (signal.ticksPassed >= SIGNAL_CHECK_TICKS) {
-      signal.exitPrice = tick.price;
-
-      const difference =
-        signal.exitPrice - signal.entryPrice;
-
-      if (difference === 0) {
-        signal.result = "FLAT";
-
-      } else if (
-        signal.direction === "RISE" &&
-        difference > 0
-      ) {
-        signal.result = "WIN";
-
-      } else if (
-        signal.direction === "FALL" &&
-        difference < 0
-      ) {
-        signal.result = "WIN";
-
-      } else {
-        signal.result = "LOSS";
-      }
-
-      signal.status = "COMPLETED";
-
-      signalHistory.unshift(signal);
-
-      if (signalHistory.length > SIGNAL_HISTORY_LIMIT) {
-        signalHistory.pop();
-      }
-
-      pendingSignals.splice(i, 1);
+    if (signal.ticksPassed < SIGNAL_CHECK_TICKS) {
+      continue;
     }
+
+    signal.exitPrice = tick.price;
+
+    const difference =
+      signal.exitPrice - signal.entryPrice;
+
+    if (difference === 0) {
+      signal.result = "FLAT";
+
+    } else if (
+      signal.direction === "RISE" &&
+      difference > 0
+    ) {
+      signal.result = "WIN";
+
+    } else if (
+      signal.direction === "FALL" &&
+      difference < 0
+    ) {
+      signal.result = "WIN";
+
+    } else {
+      signal.result = "LOSS";
+    }
+
+    signal.status = "COMPLETED";
+
+    signalHistory.unshift(signal);
+
+    if (signalHistory.length > SIGNAL_HISTORY_LIMIT) {
+      signalHistory.pop();
+    }
+
+    pendingSignals.splice(i, 1);
   }
+
+  updateSignalHistoryDisplay();
 }
 
 // HISTORY DISPLAY
@@ -685,7 +692,7 @@ function updateSignalHistoryDisplay() {
       <div style="padding:8px;margin-top:6px;border-bottom:1px solid #20344c;">
         <span style="color:${signal.direction === "RISE" ? "#20d68b" : "#ff6262"}">${signal.direction}</span>
         | Entry: ${signal.entryPrice}
-        | ${signal.ticksPassed}/${SIGNAL_CHECK_TICKS} sampled ticks
+        | ${signal.ticksPassed}/${SIGNAL_CHECK_TICKS} observations
         | PENDING
       </div>
     `).join("");
@@ -740,7 +747,7 @@ function updateSignalHistoryDisplay() {
     </div>
 
     <div style="margin-top:5px;">
-      Directional hit rate: ${winRate}%
+      Experimental directional hit rate: ${winRate}%
     </div>
 
     <hr style="border-color:#20344c;">
@@ -756,7 +763,7 @@ function updateSignalHistoryDisplay() {
     ${historyHTML}
 
     <small style="display:block;margin-top:10px;color:#9fb4cc;">
-      Experimental directional tracker • 5 sampled ticks •
+      Experimental tracker • 5 sampled observations •
       Not actual contract outcomes • No contracts purchased
     </small>
   `;
@@ -818,12 +825,14 @@ function recordMarketTick(tick) {
     return;
   }
 
+  // Prevent duplicate observations
   if (epoch === lastTickEpoch) {
     return;
   }
 
   lastTickEpoch = epoch;
 
+  // Evaluate existing signals before adding the new observation
   evaluatePendingSignals({
     price,
     epoch
