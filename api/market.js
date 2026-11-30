@@ -31,8 +31,11 @@ export default async function handler(req, res) {
   let socket;
 
   try {
-    const tick = await new Promise((resolve, reject) => {
+    const marketData = await new Promise((resolve, reject) => {
       let settled = false;
+      let tick = null;
+      let m1 = null;
+      let m5 = null;
 
       const timer = setTimeout(() => {
         finish(reject, new Error("Market data timed out"));
@@ -57,7 +60,26 @@ export default async function handler(req, res) {
 
       socket.on("open", () => {
         socket.send(JSON.stringify({
-          ticks: symbol
+          ticks: symbol,
+          req_id: 1
+        }));
+
+        socket.send(JSON.stringify({
+          ticks_history: symbol,
+          end: "latest",
+          count: 100,
+          style: "candles",
+          granularity: 60,
+          req_id: 2
+        }));
+
+        socket.send(JSON.stringify({
+          ticks_history: symbol,
+          end: "latest",
+          count: 100,
+          style: "candles",
+          granularity: 300,
+          req_id: 3
         }));
       });
 
@@ -66,19 +88,40 @@ export default async function handler(req, res) {
           const data = JSON.parse(message.toString());
 
           if (data.error) {
-            finish(reject, new Error(data.error.message));
+            finish(
+              reject,
+              new Error(data.error.message || "Market data error")
+            );
             return;
           }
 
-          if (data.tick) {
-            finish(resolve, {
+          if (data.tick && data.req_id === 1) {
+            tick = {
               symbol: data.tick.symbol,
               price: data.tick.quote,
               epoch: data.tick.epoch
+            };
+          }
+
+          if (data.candles && data.req_id === 2) {
+            m1 = data.candles;
+          }
+
+          if (data.candles && data.req_id === 3) {
+            m5 = data.candles;
+          }
+
+          if (tick && m1 && m5) {
+            finish(resolve, {
+              tick,
+              candles: {
+                m1,
+                m5
+              }
             });
           }
         } catch {
-          finish(reject, new Error("Invalid response"));
+          finish(reject, new Error("Invalid market response"));
         }
       });
 
@@ -96,7 +139,8 @@ export default async function handler(req, res) {
     return res.status(200).json({
       success: true,
       mode: "MARKET_DATA_ONLY",
-      tick
+      tick: marketData.tick,
+      candles: marketData.candles
     });
 
   } catch (error) {
